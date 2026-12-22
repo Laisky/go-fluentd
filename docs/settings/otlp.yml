@@ -7,7 +7,11 @@ settings:
     listen_addr: 127.0.0.1:4318
     storage_dir: ./var/otlp
     bearer_token_env: GO_FLUENTD_OTLP_TOKEN
-    # Non-loopback listening requires a TLS key pair. Optional mTLS:
+    # Primary non-loopback listening requires a TLS key pair. Optional mTLS:
+    # Opt in to a second HTTP endpoint only on an isolated, encrypted network.
+    # Resolves one assigned RFC1918/Tailnet IPv4 from an exact IP or interface;
+    # never use wildcard or publicly publish this port. Keep the same bearer token.
+    # private_http_listen_addr: eth1:4319
     # tls_cert_file: /run/otlp/server.crt
     # tls_key_file: /run/otlp/server.key
     # client_ca_file: /run/otlp/client-ca.crt

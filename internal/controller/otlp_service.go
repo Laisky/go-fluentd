@@ -64,6 +64,9 @@ type OTLPServiceConfig struct {
 	ReplayBatch           int                      `mapstructure:"replay_batch"`
 	ReplayInterval        time.Duration            `mapstructure:"replay_interval"`
 	Destinations          []OTLPServiceDestination `mapstructure:"destinations"`
+
+	// Explicit protected-network HTTP listener; never an implicit TLS downgrade.
+	PrivateHTTPListenAddress string `mapstructure:"private_http_listen_addr"`
 }
 
 type OTLPServiceDestination struct {
@@ -263,7 +266,7 @@ func loadOTLPCA(path string) (*x509.CertPool, error) {
 	return p, nil
 }
 
-// OTLPService owns its listener, HTTP server, scheduler, WAL and exporters.
+// OTLPService owns its listeners, shared HTTP server, scheduler, WAL and exporters.
 // Start validates and binds synchronously. Wait reports a serve/storage fault;
 // Stop cancels requests and waits for storage ownership to be released. Sync
 // syscalls cannot be interrupted and can exceed the HTTP shutdown budget.
@@ -272,6 +275,7 @@ type OTLPService struct {
 	owner                  *OTLPJournal
 	server                 *http.Server
 	listener               net.Listener
+	privateHTTPListener    net.Listener
 	exporters              []*otlphttp.Exporter
 	cancel                 context.CancelFunc
 	done                   chan struct{}
@@ -310,6 +314,16 @@ func StartOTLPService(parent context.Context, c OTLPServiceConfig) (_ *OTLPServi
 	}
 	if !ip.IsLoopback() && c.TLSCertFile == "" {
 		return nil, errors.New("non-loopback OTLP listener requires TLS")
+	}
+	var privateAddress string
+	if c.PrivateHTTPListenAddress != "" {
+		if c.ClientCAFile != "" {
+			return nil, errors.New("OTLP private HTTP cannot be enabled with mandatory client certificates")
+		}
+		privateAddress, err = privateOTLPAddress(c.PrivateHTTPListenAddress)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if c.ClientCAFile != "" && c.TLSCertFile == "" {
 		return nil, errors.New("OTLP client CA requires TLS")
@@ -362,6 +376,9 @@ func StartOTLPService(parent context.Context, c OTLPServiceConfig) (_ *OTLPServi
 			if s.listener != nil {
 				_ = s.listener.Close()
 			}
+			if s.privateHTTPListener != nil {
+				_ = s.privateHTTPListener.Close()
+			}
 			if s.owner != nil {
 				_ = s.owner.Close()
 			}
@@ -399,7 +416,18 @@ func StartOTLPService(parent context.Context, c OTLPServiceConfig) (_ *OTLPServi
 	if e != nil {
 		return nil, fmt.Errorf("bind OTLP listener: %w", e)
 	}
-	s.listener = netutil.LimitListener(ln, c.MaxConnections)
+	s.listener = ln
+	if privateAddress != "" {
+		private, e := net.Listen("tcp4", privateAddress)
+		if e != nil {
+			return nil, fmt.Errorf("bind OTLP private HTTP listener: %w", e)
+		}
+		slots := make(chan struct{}, c.MaxConnections)
+		s.listener = newOTLPConnectionListener(ln, slots)
+		s.privateHTTPListener = newOTLPConnectionListener(private, slots)
+	} else {
+		s.listener = netutil.LimitListener(ln, c.MaxConnections)
+	}
 	s.owner, err = OpenOTLPJournal(ctx, OTLPJournalConfig{RetainAccepted: c.RetainAccepted, SharedStorageDirectory: c.SharedStorageDirectory, SharedStorageBytes: c.SharedStorageBytes, WALSegmentBytes: c.WALSegmentBytes, Directory: c.StorageDirectory, Compress: c.JournalGzip, Limits: otlpstate.Limits{PayloadBytes: int(c.MaxDecodedBytes), ResponseBytes: int(c.MaxResponseBytes)}, MaxWALBytes: c.MaxWALBytes, MaxStorageBytes: c.MaxStorageBytes, MaxStorageFiles: c.MaxStorageFiles, StorageScanMaxEntries: c.StorageScanMaxEntries, StorageScanTimeout: c.StorageScanTimeout, ReceiptGC: c.ReceiptGC, ReplayBatch: c.ReplayBatch, ReplayInterval: c.ReplayInterval}, peers)
 	if err != nil {
 		return nil, err
@@ -421,7 +449,11 @@ func StartOTLPService(parent context.Context, c OTLPServiceConfig) (_ *OTLPServi
 }
 
 func (s *OTLPService) run(ctx context.Context, shutdown time.Duration) {
-	serve, worker := make(chan error, 1), make(chan error, 1)
+	listeners := 1
+	if s.privateHTTPListener != nil {
+		listeners++
+	}
+	serve, worker := make(chan error, listeners), make(chan error, 1)
 	go func() {
 		if s.server.TLSConfig != nil {
 			serve <- s.server.ServeTLS(s.listener, "", "")
@@ -429,12 +461,15 @@ func (s *OTLPService) run(ctx context.Context, shutdown time.Duration) {
 			serve <- s.server.Serve(s.listener)
 		}
 	}()
+	if s.privateHTTPListener != nil {
+		go func() { serve <- s.server.Serve(s.privateHTTPListener) }()
+	}
 	go func() { worker <- s.owner.Run(ctx) }()
 	var se, we error
-	serveDone, workerDone := false, false
+	serveDone, workerDone := 0, false
 	select {
 	case se = <-serve:
-		serveDone = true
+		serveDone++
 	case we = <-worker:
 		workerDone = true
 	case <-ctx.Done():
@@ -446,8 +481,14 @@ func (s *OTLPService) run(ctx context.Context, shutdown time.Duration) {
 	if de != nil {
 		_ = s.server.Close()
 	}
-	if !serveDone {
-		se = <-serve
+	if errors.Is(se, http.ErrServerClosed) {
+		se = nil
+	}
+	for ; serveDone < listeners; serveDone++ {
+		e := <-serve
+		if !errors.Is(e, http.ErrServerClosed) {
+			se = errors.Join(se, e)
+		}
 	}
 	if !workerDone {
 		we = <-worker
@@ -455,9 +496,6 @@ func (s *OTLPService) run(ctx context.Context, shutdown time.Duration) {
 	ce := s.owner.Close()
 	for _, x := range s.exporters {
 		x.Close()
-	}
-	if errors.Is(se, http.ErrServerClosed) {
-		se = nil
 	}
 	if errors.Is(we, context.Canceled) || errors.Is(we, context.DeadlineExceeded) || errors.Is(we, ErrOTLPJournalClosed) {
 		we = nil

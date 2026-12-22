@@ -280,8 +280,18 @@ loopback or a protected management network. That listener does not supply a
 public-facing authentication or TLS boundary; use authenticated TLS termination and network controls. Do not
 publish profiling endpoints through a public ingress. `--addr` does not change
 the addresses configured for Fluent/Syslog receivers. The separate opt-in OTLP
-listener requires bearer authentication and TLS for non-loopback addresses; it
-does not expose the management routes.
+listener requires bearer authentication and TLS for its primary non-loopback
+address; it does not expose management routes. For traffic already protected
+by an isolated encrypted network (for example a Tailscale link, or the private
+container bridge on the same host), an explicit
+`settings.otlp.private_http_listen_addr` such as `eth1:4319` adds HTTP on
+an exact private IPv4 interface with the same bearer token, receiver,
+connection/request limits, durable journal and exporters. A numeric assigned
+RFC1918 or Tailscale IPv4 is also supported. DNS names, wildcard/public addresses,
+ambiguous private interfaces and combining this option with mandatory client
+certificates are refused. This option does not itself encrypt traffic: attach
+the interface only to a protected network, do not publish the port publicly,
+and retain the existing TLS endpoint until all clients are migrated.
 
 The HTTP input's legacy `MD5(timestamp + salt)` check does **not** authenticate
 the message body or prevent replay. It is not a replacement for TLS, caller
